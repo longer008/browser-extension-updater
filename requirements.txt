@@ -7,6 +7,8 @@ packaging>=21.0
 rich>=12.0.0
 pyyaml>=6.0
 click>=8.0.0
+cryptography>=3.4.0  # 备份加密
+win10toast>=0.9      # Windows 通知 (可选)
 
 # 开发依赖 (可选)
 # pytest>=7.0.0

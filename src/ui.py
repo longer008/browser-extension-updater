@@ -9,18 +9,95 @@ from typing import Optional
 import sys
 import threading
 from datetime import datetime
+import requests
+from requests.auth import HTTPBasicAuth, HTTPDigestAuth
+import hashlib
 import base64
-from urllib import request
+import os
+
+# 加密相关
+try:
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    HAS_CRYPTO = True
+except ImportError:
+    HAS_CRYPTO = False
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).parent.parent))
     from src.config import ExtensionConfig, Settings, Config, load_config
     from src.github import GitHubClient
     from src.browser import ChromeExtensionReader, EdgeExtensionReader
+    from src.scheduler import TaskScheduler
+    from src.notifier import notify_update_available, notify_update_complete
 else:
     from .config import ExtensionConfig, Settings, Config, load_config
     from .github import GitHubClient
     from .browser import ChromeExtensionReader, EdgeExtensionReader
+    from .scheduler import TaskScheduler
+    from .notifier import notify_update_available, notify_update_complete
+
+
+class BackupCrypto:
+    """备份加密/解密工具"""
+    SALT_SIZE = 16
+    
+    @staticmethod
+    def _derive_key(password: str, salt: bytes) -> bytes:
+        """从密码派生加密密钥"""
+        if HAS_CRYPTO:
+            kdf = PBKDF2HMAC(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=salt,
+                iterations=100000,
+            )
+            return base64.urlsafe_b64encode(kdf.derive(password.encode()))
+        else:
+            # 简单的密钥派生（不推荐用于生产环境）
+            key = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 100000)
+            return base64.urlsafe_b64encode(key)
+    
+    @staticmethod
+    def encrypt(data: bytes, password: str) -> bytes:
+        """加密数据"""
+        salt = os.urandom(BackupCrypto.SALT_SIZE)
+        key = BackupCrypto._derive_key(password, salt)
+        
+        if HAS_CRYPTO:
+            f = Fernet(key)
+            encrypted = f.encrypt(data)
+        else:
+            # 简单的 XOR 加密（仅作为后备方案）
+            key_bytes = base64.urlsafe_b64decode(key)
+            encrypted = bytes([b ^ key_bytes[i % len(key_bytes)] for i, b in enumerate(data)])
+            encrypted = base64.urlsafe_b64encode(encrypted)
+        
+        # 返回 salt + encrypted
+        return base64.urlsafe_b64encode(salt) + b':' + encrypted
+    
+    @staticmethod
+    def decrypt(data: bytes, password: str) -> bytes:
+        """解密数据"""
+        try:
+            parts = data.split(b':')
+            if len(parts) != 2:
+                raise ValueError("无效的加密数据格式")
+            
+            salt = base64.urlsafe_b64decode(parts[0])
+            encrypted = parts[1]
+            key = BackupCrypto._derive_key(password, salt)
+            
+            if HAS_CRYPTO:
+                f = Fernet(key)
+                return f.decrypt(encrypted)
+            else:
+                key_bytes = base64.urlsafe_b64decode(key)
+                encrypted_bytes = base64.urlsafe_b64decode(encrypted)
+                return bytes([b ^ key_bytes[i % len(key_bytes)] for i, b in enumerate(encrypted_bytes)])
+        except Exception as e:
+            raise ValueError(f"解密失败: {e}")
 
 
 def center_window(window, parent=None):
@@ -67,6 +144,18 @@ class LogManager:
             self._stats["extensions"][name] = {"checks": 0, "updates": 0}
         self._stats["extensions"][name]["checks"] += 1
         self._save_stats()
+        # 同时写入日志
+        status = "最新" if local == remote else f"{local} -> {remote}"
+        self.log(f"检查 {name}: {status}")
+    
+    def record_update(self, name, version):
+        """记录更新操作"""
+        if name not in self._stats["extensions"]:
+            self._stats["extensions"][name] = {"checks": 0, "updates": 0}
+        self._stats["extensions"][name]["updates"] += 1
+        self._stats["total_updates"] = self._stats.get("total_updates", 0) + 1
+        self._save_stats()
+        self.log(f"更新 {name}: 已更新到 {version}")
     
     def get_stats(self): return self._stats.copy()
     def get_logs(self, n=100):
@@ -75,56 +164,112 @@ class LogManager:
 
 
 class WebDAVClient:
+    """WebDAV 客户端，支持 Basic 和 Digest 认证"""
+    BACKUP_DIR = "browser_updater_backups"
+    
     def __init__(self, url, username, password, timeout=30):
         self.url = url.rstrip("/")
-        self.auth = base64.b64encode(f"{username}:{password}".encode()).decode()
+        self.username = username
+        self.password = password
         self.timeout = timeout
+        self.session = requests.Session()
     
-    def _req(self, method, path, data=None):
-        req = request.Request(f"{self.url}/{path}", data=data, method=method)
-        req.add_header("Authorization", f"Basic {self.auth}")
-        if data: req.add_header("Content-Type", "application/json")
-        with request.urlopen(req, timeout=self.timeout) as r: return r.read()
+    def _get_auth(self, use_digest=False):
+        """获取认证对象"""
+        if use_digest:
+            return HTTPDigestAuth(self.username, self.password)
+        return HTTPBasicAuth(self.username, self.password)
     
-    def upload(self, path, data): self._req("PUT", path, data)
-    def download(self, path): return self._req("GET", path)
-
-
-class WebDAVDialog(tk.Toplevel):
-    def __init__(self, parent, settings=None):
-        super().__init__(parent)
-        self.result = None
-        self.title("WebDAV 设置")
-        self.geometry("400x200")
-        self.resizable(False, False)
-        self.transient(parent)
-        self.grab_set()
-        settings = settings or {}
-        frame = ttk.Frame(self, padding=20)
-        frame.pack(fill=tk.BOTH, expand=True)
+    def _request(self, method, path="", data=None, headers=None, try_digest=True):
+        """发送请求，自动处理认证方式"""
+        url = f"{self.url}/{path}" if path else self.url
         
-        ttk.Label(frame, text="服务器地址:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        self.url_var = tk.StringVar(value=settings.get("url", ""))
-        ttk.Entry(frame, textvariable=self.url_var, width=35).grid(row=0, column=1, pady=5)
+        # 先尝试 Basic 认证
+        try:
+            resp = self.session.request(
+                method, url, data=data, headers=headers,
+                auth=self._get_auth(use_digest=False),
+                timeout=self.timeout
+            )
+            if resp.status_code != 401:
+                resp.raise_for_status()
+                return resp
+        except requests.exceptions.HTTPError as e:
+            if resp.status_code != 401:
+                raise
         
-        ttk.Label(frame, text="用户名:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        self.user_var = tk.StringVar(value=settings.get("username", ""))
-        ttk.Entry(frame, textvariable=self.user_var, width=35).grid(row=1, column=1, pady=5)
+        # Basic 失败，尝试 Digest 认证
+        if try_digest:
+            resp = self.session.request(
+                method, url, data=data, headers=headers,
+                auth=self._get_auth(use_digest=True),
+                timeout=self.timeout
+            )
+            resp.raise_for_status()
+            return resp
         
-        ttk.Label(frame, text="密码:").grid(row=2, column=0, sticky=tk.W, pady=5)
-        self.pass_var = tk.StringVar(value=settings.get("password", ""))
-        ttk.Entry(frame, textvariable=self.pass_var, width=35, show="*").grid(row=2, column=1, pady=5)
-        
-        btn = ttk.Frame(frame)
-        btn.grid(row=3, column=0, columnspan=2, pady=15)
-        ttk.Button(btn, text="确定", command=self._ok, width=10).pack(side=tk.LEFT, padx=10)
-        ttk.Button(btn, text="取消", command=self.destroy, width=10).pack(side=tk.LEFT)
-        center_window(self, parent)
-        self.wait_window()
+        raise Exception(f"认证失败 (HTTP {resp.status_code})")
     
-    def _ok(self):
-        self.result = {"url": self.url_var.get(), "username": self.user_var.get(), "password": self.pass_var.get()}
-        self.destroy()
+    def test_connection(self):
+        """测试连接，返回 (success, message)"""
+        try:
+            resp = self._request("PROPFIND", headers={"Depth": "0"})
+            return True, f"连接成功 (HTTP {resp.status_code})"
+        except requests.exceptions.HTTPError as e:
+            return False, f"HTTP {e.response.status_code}: {e.response.reason}"
+        except requests.exceptions.ConnectionError:
+            return False, "无法连接到服务器"
+        except requests.exceptions.Timeout:
+            return False, "连接超时"
+        except Exception as e:
+            return False, str(e)
+    
+    def ensure_backup_dir(self):
+        """确保备份目录存在"""
+        try:
+            self._request("MKCOL", self.BACKUP_DIR)
+        except requests.exceptions.HTTPError as e:
+            # 405 表示目录已存在，忽略
+            if e.response.status_code not in (405, 409):
+                raise
+    
+    def list_backups(self):
+        """列出备份目录中的文件"""
+        try:
+            resp = self._request("PROPFIND", self.BACKUP_DIR, headers={"Depth": "1"})
+            # 解析 XML 响应获取文件列表
+            import re
+            files = []
+            # 简单解析 href 标签
+            for match in re.finditer(r'<[^>]*href[^>]*>([^<]+)</[^>]*href>', resp.text, re.IGNORECASE):
+                href = match.group(1)
+                # 支持 .json 和 .enc 文件
+                if href.endswith('.json') or href.endswith('.enc'):
+                    # 提取文件名
+                    filename = href.rstrip('/').split('/')[-1]
+                    if filename:
+                        files.append(filename)
+            return sorted(files, reverse=True)  # 最新的在前
+        except Exception:
+            return []
+    
+    def upload(self, path, data):
+        """上传文件"""
+        self._request("PUT", path, data=data)
+    
+    def download(self, path):
+        """下载文件"""
+        resp = self._request("GET", path)
+        return resp.content
+    
+    def backup_to_dir(self, filename, data):
+        """备份到备份目录"""
+        self.ensure_backup_dir()
+        self.upload(f"{self.BACKUP_DIR}/{filename}", data)
+    
+    def download_from_dir(self, filename):
+        """从备份目录下载"""
+        return self.download(f"{self.BACKUP_DIR}/{filename}")
 
 
 class ExtensionDialog(tk.Toplevel):
@@ -202,7 +347,7 @@ class SettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.result = None
         self.title("全局设置")
-        self.geometry("480x400")
+        self.geometry("480x450")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -266,12 +411,50 @@ class SettingsDialog(tk.Toplevel):
         
         ttk.Label(br, text="留空将自动搜索插件目录", font=("", 8)).grid(row=2, column=0, columnspan=2, pady=10)
         
+        # 云同步设置
+        cloud = ttk.Frame(notebook, padding=15)
+        notebook.add(cloud, text="云同步")
+        
+        ttk.Label(cloud, text="WebDAV 服务器:").grid(row=0, column=0, sticky=tk.W, pady=8)
+        self.webdav_url_var = tk.StringVar(value=settings.webdav_url)
+        ttk.Entry(cloud, textvariable=self.webdav_url_var, width=32).grid(row=0, column=1, pady=8, sticky=tk.W)
+        
+        ttk.Label(cloud, text="用户名:").grid(row=1, column=0, sticky=tk.W, pady=8)
+        self.webdav_user_var = tk.StringVar(value=settings.webdav_username)
+        ttk.Entry(cloud, textvariable=self.webdav_user_var, width=32).grid(row=1, column=1, pady=8, sticky=tk.W)
+        
+        ttk.Label(cloud, text="密码:").grid(row=2, column=0, sticky=tk.W, pady=8)
+        self.webdav_pass_var = tk.StringVar(value=settings.webdav_password)
+        ttk.Entry(cloud, textvariable=self.webdav_pass_var, width=32, show="*").grid(row=2, column=1, pady=8, sticky=tk.W)
+        
+        test_frame = ttk.Frame(cloud)
+        test_frame.grid(row=3, column=0, columnspan=2, pady=10)
+        ttk.Button(test_frame, text="测试连接", command=self._test_webdav, width=12).pack(side=tk.LEFT)
+        self.webdav_status_var = tk.StringVar(value="")
+        ttk.Label(test_frame, textvariable=self.webdav_status_var, font=("", 8)).pack(side=tk.LEFT, padx=10)
+        
+        ttk.Label(cloud, text="配置后可在文件菜单中进行备份/恢复", font=("", 8)).grid(row=4, column=0, columnspan=2, pady=5)
+        
         btn = ttk.Frame(self)
         btn.pack(pady=10)
         ttk.Button(btn, text="确定", command=self._ok, width=10).pack(side=tk.LEFT, padx=10)
         ttk.Button(btn, text="取消", command=self.destroy, width=10).pack(side=tk.LEFT)
         center_window(self, parent)
         self.wait_window()
+    
+    def _test_webdav(self):
+        url = self.webdav_url_var.get().strip()
+        if not url:
+            self.webdav_status_var.set("请输入服务器地址")
+            return
+        self.webdav_status_var.set("测试中...")
+        self.update()
+        try:
+            client = WebDAVClient(url, self.webdav_user_var.get(), self.webdav_pass_var.get())
+            success, msg = client.test_connection()
+            self.webdav_status_var.set("✓ " + msg if success else "✗ " + msg[:30])
+        except Exception as e:
+            self.webdav_status_var.set(f"✗ {str(e)[:30]}")
     
     def _ok(self):
         try:
@@ -289,7 +472,10 @@ class SettingsDialog(tk.Toplevel):
             proxy=self.proxy_var.get(),
             timeout=timeout,
             chrome_profile=self.chrome_var.get(),
-            edge_profile=self.edge_var.get()
+            edge_profile=self.edge_var.get(),
+            webdav_url=self.webdav_url_var.get().strip(),
+            webdav_username=self.webdav_user_var.get(),
+            webdav_password=self.webdav_pass_var.get()
         )
         self.destroy()
 
@@ -344,8 +530,163 @@ class LogDialog(tk.Toplevel):
         center_window(self, parent)
 
 
+class RestoreDialog(tk.Toplevel):
+    """从 WebDAV 恢复备份的选择对话框"""
+    def __init__(self, parent, client, backups, on_restore):
+        super().__init__(parent)
+        self.client = client
+        self.on_restore = on_restore
+        self.title("选择备份文件")
+        self.geometry("400x350")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        
+        frame = ttk.Frame(self, padding=15)
+        frame.pack(fill=tk.BOTH, expand=True)
+        
+        ttk.Label(frame, text="选择要恢复的备份:", font=("", 10)).pack(anchor=tk.W, pady=5)
+        
+        # 备份列表
+        list_frame = ttk.Frame(frame)
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=5)
+        
+        scrollbar = ttk.Scrollbar(list_frame)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        self.listbox = tk.Listbox(list_frame, yscrollcommand=scrollbar.set, font=("Consolas", 9))
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=self.listbox.yview)
+        
+        for backup in backups:
+            self.listbox.insert(tk.END, backup)
+        
+        if backups:
+            self.listbox.selection_set(0)
+        
+        self.listbox.bind("<Double-1>", lambda e: self._restore())
+        
+        btn_frame = ttk.Frame(frame)
+        btn_frame.pack(pady=10)
+        ttk.Button(btn_frame, text="恢复", command=self._restore, width=10).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="取消", command=self.destroy, width=10).pack(side=tk.LEFT, padx=5)
+        
+        center_window(self, parent)
+    
+    def _restore(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            messagebox.showwarning("提示", "请选择一个备份文件", parent=self)
+            return
+        filename = self.listbox.get(sel[0])
+        self.destroy()
+        self.on_restore(self.client, filename)
+
+
+class BackgroundTaskDialog(tk.Toplevel):
+    """后台任务管理对话框"""
+    def __init__(self, parent, config_path: str, interval_hours: int):
+        super().__init__(parent)
+        self.config_path = config_path
+        self.interval_hours = interval_hours
+        self.title("后台任务管理")
+        self.geometry("450x320")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        
+        frame = ttk.Frame(self, padding=20)
+        frame.pack(fill=tk.BOTH, expand=True)
+        
+        ttk.Label(frame, text="后台自动更新", font=("", 12, "bold")).pack(anchor=tk.W)
+        ttk.Label(frame, text="使用 Windows 任务计划程序在后台定时检查更新", 
+                  font=("", 9)).pack(anchor=tk.W, pady=(0, 15))
+        
+        # 状态信息
+        self.status_frame = ttk.LabelFrame(frame, text="当前状态", padding=10)
+        self.status_frame.pack(fill=tk.X, pady=10)
+        
+        self.status_var = tk.StringVar()
+        self.next_run_var = tk.StringVar()
+        ttk.Label(self.status_frame, textvariable=self.status_var).pack(anchor=tk.W)
+        ttk.Label(self.status_frame, textvariable=self.next_run_var).pack(anchor=tk.W)
+        
+        # 间隔设置
+        interval_frame = ttk.Frame(frame)
+        interval_frame.pack(fill=tk.X, pady=10)
+        ttk.Label(interval_frame, text="检查间隔:").pack(side=tk.LEFT)
+        self.interval_var = tk.StringVar(value=str(interval_hours))
+        ttk.Spinbox(interval_frame, textvariable=self.interval_var, from_=1, to=168, 
+                    width=5).pack(side=tk.LEFT, padx=5)
+        ttk.Label(interval_frame, text="小时").pack(side=tk.LEFT)
+        
+        # 按钮
+        btn_frame = ttk.Frame(frame)
+        btn_frame.pack(fill=tk.X, pady=20)
+        
+        self.enable_btn = ttk.Button(btn_frame, text="启用", command=self._enable, width=10)
+        self.enable_btn.pack(side=tk.LEFT, padx=5)
+        
+        self.disable_btn = ttk.Button(btn_frame, text="禁用", command=self._disable, width=10)
+        self.disable_btn.pack(side=tk.LEFT, padx=5)
+        
+        ttk.Button(btn_frame, text="立即运行", command=self._run_now, width=10).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="关闭", command=self.destroy, width=10).pack(side=tk.LEFT, padx=5)
+        
+        self._refresh_status()
+        center_window(self, parent)
+    
+    def _refresh_status(self):
+        """刷新状态显示"""
+        info = TaskScheduler.get_task_info()
+        if info.get("exists"):
+            self.status_var.set("✓ 后台任务已启用")
+            next_run = info.get("next_run", "未知")
+            self.next_run_var.set(f"下次运行: {next_run}")
+            self.enable_btn.config(text="更新设置")
+        else:
+            self.status_var.set("✗ 后台任务未启用")
+            self.next_run_var.set("")
+            self.enable_btn.config(text="启用")
+    
+    def _enable(self):
+        """启用后台任务"""
+        try:
+            interval = int(self.interval_var.get())
+            if interval < 1:
+                raise ValueError()
+        except:
+            messagebox.showerror("错误", "间隔必须是正整数", parent=self)
+            return
+        
+        success, msg = TaskScheduler.create_task(interval, self.config_path)
+        if success:
+            messagebox.showinfo("成功", msg, parent=self)
+        else:
+            messagebox.showerror("错误", msg, parent=self)
+        self._refresh_status()
+    
+    def _disable(self):
+        """禁用后台任务"""
+        if messagebox.askyesno("确认", "确定要禁用后台自动更新吗？", parent=self):
+            success, msg = TaskScheduler.delete_task()
+            if success:
+                messagebox.showinfo("成功", msg, parent=self)
+            else:
+                messagebox.showerror("错误", msg, parent=self)
+            self._refresh_status()
+    
+    def _run_now(self):
+        """立即运行"""
+        success, msg = TaskScheduler.run_task_now()
+        if success:
+            messagebox.showinfo("成功", msg, parent=self)
+        else:
+            messagebox.showerror("错误", msg, parent=self)
+
+
 class VersionCheckDialog(tk.Toplevel):
-    def __init__(self, parent, ext: ExtensionConfig, settings: Settings):
+    def __init__(self, parent, ext: ExtensionConfig, settings: Settings, log_mgr: LogManager = None):
         super().__init__(parent)
         self.title(f"检查版本 - {ext.name}")
         self.geometry("500x260")
@@ -355,6 +696,7 @@ class VersionCheckDialog(tk.Toplevel):
         
         self.ext = ext
         self.settings = settings
+        self.log_mgr = log_mgr
         self._cancelled = False
         
         frame = ttk.Frame(self, padding=20)
@@ -419,9 +761,16 @@ class VersionCheckDialog(tk.Toplevel):
             remote = release.tag_name.lstrip("vV")
             
             if self._cancelled: return
+            
+            # 记录日志
+            if self.log_mgr:
+                self.log_mgr.record_check(self.ext.name, local, remote)
+            
             self.after(0, lambda: self._show_result(local, remote, ext_path))
         except Exception as e:
             if not self._cancelled:
+                if self.log_mgr:
+                    self.log_mgr.log(f"检查 {self.ext.name} 失败: {e}")
                 self.after(0, lambda: self._show_error(str(e)))
     
     def _show_result(self, local, remote, path):
@@ -447,7 +796,7 @@ class VersionCheckDialog(tk.Toplevel):
 
 class UpdateDialog(tk.Toplevel):
     """更新进度对话框"""
-    def __init__(self, parent, extensions: list, settings: Settings, log_mgr: LogManager):
+    def __init__(self, parent, extensions: list, settings: Settings, log_mgr: LogManager, on_complete=None):
         super().__init__(parent)
         self.title("更新扩展")
         self.geometry("550x400")
@@ -458,6 +807,7 @@ class UpdateDialog(tk.Toplevel):
         self.extensions = extensions
         self.settings = settings
         self.log_mgr = log_mgr
+        self.on_complete = on_complete  # 完成后的回调
         self._cancelled = False
         self.results = []
         
@@ -503,12 +853,14 @@ class UpdateDialog(tk.Toplevel):
         updated = 0
         failed = 0
         skipped = 0
+        updated_names = []
+        failed_names = []
         
         try:
             updater = ExtensionUpdater(self.settings)
         except Exception as e:
             self._log(f"初始化失败: {e}")
-            self.after(0, lambda: self._finish(0, 0, total))
+            self.after(0, lambda: self._finish(0, 0, total, [], []))
             return
         
         for i, ext in enumerate(self.extensions):
@@ -561,6 +913,7 @@ class UpdateDialog(tk.Toplevel):
                 if not asset:
                     self._log(f"  ✗ 未找到匹配的资源文件: {ext.asset_pattern}")
                     failed += 1
+                    failed_names.append(ext.name)
                     continue
                 
                 self._log(f"  下载: {asset.name}")
@@ -587,24 +940,176 @@ class UpdateDialog(tk.Toplevel):
                         version=remote_ver
                     )
                     self._log(f"  ✓ 安装完成")
+                    self.log_mgr.record_update(ext.name, remote_ver)
+                    # 删除下载的压缩包
+                    try:
+                        downloaded.unlink()
+                        self._log(f"  ✓ 已清理临时文件")
+                    except Exception as del_err:
+                        self._log(f"  ⚠ 清理临时文件失败: {del_err}")
                 else:
                     self._log(f"  ✓ 下载完成，请手动安装")
+                    self.log_mgr.log(f"下载 {ext.name}: {remote_ver} (需手动安装)")
                 
                 updated += 1
-                self.log_mgr.record_check(ext.name, local_ver or "", remote_ver)
+                updated_names.append(ext.name)
                 
             except Exception as e:
                 self._log(f"  ✗ 错误: {e}")
+                self.log_mgr.log(f"更新 {ext.name} 失败: {e}")
                 failed += 1
+                failed_names.append(ext.name)
         
-        self.after(0, lambda: self._finish(updated, failed, skipped))
+        self.after(0, lambda: self._finish(updated, failed, skipped, updated_names, failed_names))
     
-    def _finish(self, updated, failed, skipped):
+    def _finish(self, updated, failed, skipped, updated_names=None, failed_names=None):
         self.progress.configure(value=100)
         self.status_var.set(f"完成! 更新: {updated}, 失败: {failed}, 跳过: {skipped}")
-        self.btn.config(text="关闭", command=self.destroy)
+        self.btn.config(text="关闭", command=self._close)
         self._log(f"\n===== 完成 =====")
         self._log(f"更新: {updated}, 失败: {failed}, 跳过: {skipped}")
+        
+        # 发送系统通知
+        if updated_names or failed_names:
+            notify_update_complete(updated_names or [], failed_names)
+    
+    def _close(self):
+        if self.on_complete:
+            self.on_complete()
+        self.destroy()
+
+
+class CheckAllDialog(tk.Toplevel):
+    """检查所有扩展版本的对话框"""
+    def __init__(self, parent, extensions: list, settings: Settings, log_mgr: LogManager):
+        super().__init__(parent)
+        self.title("检查所有版本")
+        self.geometry("600x450")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        
+        self.extensions = extensions
+        self.settings = settings
+        self.log_mgr = log_mgr
+        self._cancelled = False
+        
+        frame = ttk.Frame(self, padding=15)
+        frame.pack(fill=tk.BOTH, expand=True)
+        
+        self.status_var = tk.StringVar(value="正在检查版本...")
+        ttk.Label(frame, textvariable=self.status_var, font=("", 10)).pack(anchor=tk.W, pady=5)
+        
+        self.progress = ttk.Progressbar(frame, mode="determinate", length=550)
+        self.progress.pack(pady=10, fill=tk.X)
+        
+        # 结果列表
+        cols = ("name", "local", "remote", "status")
+        self.tree = ttk.Treeview(frame, columns=cols, show="headings", height=12)
+        self.tree.heading("name", text="插件名称")
+        self.tree.heading("local", text="本地版本")
+        self.tree.heading("remote", text="远程版本")
+        self.tree.heading("status", text="状态")
+        self.tree.column("name", width=150)
+        self.tree.column("local", width=100)
+        self.tree.column("remote", width=100)
+        self.tree.column("status", width=180)
+        
+        scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        btn_frame = ttk.Frame(self)
+        btn_frame.pack(pady=10)
+        self.btn = ttk.Button(btn_frame, text="取消", command=self._cancel, width=10)
+        self.btn.pack()
+        
+        center_window(self, parent)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        threading.Thread(target=self._check_all, daemon=True).start()
+    
+    def _cancel(self):
+        self._cancelled = True
+        self.destroy()
+    
+    def _check_all(self):
+        from .updater import VersionComparator
+        
+        total = len(self.extensions)
+        needs_update = 0
+        up_to_date = 0
+        errors = 0
+        update_names = []  # 跟踪需要更新的扩展名称
+        
+        for i, ext in enumerate(self.extensions):
+            if self._cancelled:
+                break
+            
+            self.after(0, lambda n=ext.name: self.status_var.set(f"正在检查: {n}"))
+            self.after(0, lambda v=(i+1)*100//total: self.progress.configure(value=v))
+            
+            try:
+                # 获取本地版本
+                if ext.custom_path:
+                    manifest_path = Path(ext.custom_path) / "manifest.json"
+                    if manifest_path.exists():
+                        with open(manifest_path, "r", encoding="utf-8") as f:
+                            local_ver = json.load(f).get("version", "未知")
+                    else:
+                        local_ver = "路径无效"
+                else:
+                    profile = self.settings.chrome_profile if ext.browser == "chrome" else self.settings.edge_profile
+                    reader = get_reader(ext.browser, profile)
+                    local_ver = reader.get_extension_version(ext.extension_id) or "未安装"
+                
+                # 获取远程版本
+                client = GitHubClient(github_token=self.settings.github_token, timeout=self.settings.timeout)
+                release = client.get_latest_release(ext.github_repo)
+                remote_ver = release.tag_name.lstrip("vV")
+                
+                # 比较版本
+                status = "✓ 最新"
+                if local_ver in ("未安装", "路径无效", "未知"):
+                    status = "⚠ 需要安装"
+                    needs_update += 1
+                    update_names.append(ext.name)
+                else:
+                    try:
+                        if VersionComparator.needs_update(local_ver, remote_ver):
+                            status = "↑ 可更新"
+                            needs_update += 1
+                            update_names.append(ext.name)
+                        else:
+                            up_to_date += 1
+                    except:
+                        if local_ver != remote_ver:
+                            status = "↑ 可更新"
+                            needs_update += 1
+                            update_names.append(ext.name)
+                        else:
+                            up_to_date += 1
+                
+                self.after(0, lambda n=ext.name, l=local_ver, r=remote_ver, s=status: 
+                           self.tree.insert("", tk.END, values=(n, l, r, s)))
+                
+                self.log_mgr.record_check(ext.name, local_ver, remote_ver)
+                
+            except Exception as e:
+                errors += 1
+                self.after(0, lambda n=ext.name, err=str(e): 
+                           self.tree.insert("", tk.END, values=(n, "-", "-", f"✗ {err[:30]}")))
+        
+        self.after(0, lambda: self._finish(needs_update, up_to_date, errors, update_names))
+    
+    def _finish(self, needs_update, up_to_date, errors, update_names=None):
+        self.progress.configure(value=100)
+        self.status_var.set(f"完成! 可更新: {needs_update}, 最新: {up_to_date}, 错误: {errors}")
+        self.btn.config(text="关闭", command=self.destroy)
+        
+        # 发送系统通知
+        if update_names:
+            notify_update_available(update_names)
 
 
 class ConfigUI(tk.Tk):
@@ -613,7 +1118,6 @@ class ConfigUI(tk.Tk):
         self.config_path = Path(config_path)
         self.app_config = Config()
         self.log_mgr = LogManager()
-        self.webdav_settings = {}
         
         self.title("浏览器插件更新器")
         self.geometry("750x500")
@@ -637,14 +1141,15 @@ class ConfigUI(tk.Tk):
         file_menu.add_command(label="导入配置...", command=self._import_config)
         file_menu.add_command(label="导出配置...", command=self._export_config)
         file_menu.add_separator()
+        file_menu.add_command(label="备份到云端", command=self._webdav_backup)
+        file_menu.add_command(label="从云端恢复", command=self._webdav_restore)
+        file_menu.add_separator()
         file_menu.add_command(label="退出", command=self.quit)
         menubar.add_cascade(label="文件", menu=file_menu)
         
-        webdav_menu = tk.Menu(menubar, tearoff=0)
-        webdav_menu.add_command(label="WebDAV 设置...", command=self._webdav_settings)
-        webdav_menu.add_command(label="备份到云端", command=self._webdav_backup)
-        webdav_menu.add_command(label="从云端恢复", command=self._webdav_restore)
-        menubar.add_cascade(label="云同步", menu=webdav_menu)
+        tools_menu = tk.Menu(menubar, tearoff=0)
+        tools_menu.add_command(label="后台任务管理...", command=self._show_background_task)
+        menubar.add_cascade(label="工具", menu=tools_menu)
         
         view_menu = tk.Menu(menubar, tearoff=0)
         view_menu.add_command(label="统计信息", command=self._show_stats)
@@ -661,7 +1166,7 @@ class ConfigUI(tk.Tk):
         ttk.Button(toolbar, text="添加", command=self._add_extension, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="删除", command=self._delete_extension, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
-        ttk.Button(toolbar, text="检查", command=self._test_extension, width=8).pack(side=tk.LEFT, padx=2)
+        ttk.Button(toolbar, text="检查全部", command=self._check_all, width=10).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="更新", command=self._update_extension, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="全部更新", command=self._update_all, width=10).pack(side=tk.LEFT, padx=2)
         ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
@@ -761,7 +1266,9 @@ class ConfigUI(tk.Tk):
                 "download_dir": s.download_dir, "github_token": s.github_token,
                 "check_interval_hours": s.check_interval_hours, "auto_install": s.auto_install,
                 "proxy": s.proxy, "timeout": s.timeout,
-                "chrome_profile": s.chrome_profile, "edge_profile": s.edge_profile
+                "chrome_profile": s.chrome_profile, "edge_profile": s.edge_profile,
+                "webdav_url": s.webdav_url, "webdav_username": s.webdav_username,
+                "webdav_password": s.webdav_password
             }
         }
         try:
@@ -825,7 +1332,14 @@ class ConfigUI(tk.Tk):
             return
         idx = int(sel[0])
         ext = self.app_config.extensions[idx]
-        VersionCheckDialog(self, ext, self.app_config.settings)
+        VersionCheckDialog(self, ext, self.app_config.settings, self.log_mgr)
+    
+    def _check_all(self):
+        """检查所有扩展的版本"""
+        if not self.app_config.extensions:
+            messagebox.showwarning("提示", "没有配置任何扩展")
+            return
+        CheckAllDialog(self, self.app_config.extensions, self.app_config.settings, self.log_mgr)
     
     def _update_extension(self):
         """更新选中的扩展"""
@@ -835,8 +1349,7 @@ class ConfigUI(tk.Tk):
             return
         idx = int(sel[0])
         ext = self.app_config.extensions[idx]
-        UpdateDialog(self, [ext], self.app_config.settings, self.log_mgr)
-        self._refresh_list()
+        UpdateDialog(self, [ext], self.app_config.settings, self.log_mgr, on_complete=self._refresh_list)
     
     def _update_all(self):
         """更新所有扩展"""
@@ -844,8 +1357,7 @@ class ConfigUI(tk.Tk):
             messagebox.showwarning("提示", "没有配置任何扩展")
             return
         if messagebox.askyesno("确认", f"确定要检查并更新所有 {len(self.app_config.extensions)} 个扩展吗？"):
-            UpdateDialog(self, self.app_config.extensions, self.app_config.settings, self.log_mgr)
-            self._refresh_list()
+            UpdateDialog(self, self.app_config.extensions, self.app_config.settings, self.log_mgr, on_complete=self._refresh_list)
     
     def _edit_settings(self):
         dlg = SettingsDialog(self, self.app_config.settings)
@@ -853,69 +1365,111 @@ class ConfigUI(tk.Tk):
             self.app_config.settings = dlg.result
             self._refresh_list()
             self.status_var.set("设置已更新")
-
-    def _webdav_settings(self):
-        dlg = WebDAVDialog(self, self.webdav_settings)
-        if dlg.result:
-            self.webdav_settings = dlg.result
-            self.status_var.set("WebDAV 设置已更新")
     
     def _webdav_backup(self):
-        if not self.webdav_settings.get("url"):
-            messagebox.showwarning("提示", "请先配置 WebDAV 设置")
+        s = self.app_config.settings
+        if not s.webdav_url:
+            messagebox.showwarning("提示", "请先在设置中配置 WebDAV")
             return
+        
+        # 询问加密密码
+        password = simpledialog.askstring("加密备份", "请输入加密密码 (留空则不加密):", 
+                                          show="*", parent=self)
+        if password is None:  # 用户取消
+            return
+        
         try:
-            client = WebDAVClient(self.webdav_settings["url"], 
-                                  self.webdav_settings["username"],
-                                  self.webdav_settings["password"])
-            s = self.app_config.settings
+            client = WebDAVClient(s.webdav_url, s.webdav_username, s.webdav_password)
             data = {
                 "extensions": [{"name": e.name, "extension_id": e.extension_id, "github_repo": e.github_repo,
-                               "asset_pattern": e.asset_pattern, "browser": e.browser} for e in self.app_config.extensions],
+                               "asset_pattern": e.asset_pattern, "browser": e.browser,
+                               "custom_path": e.custom_path} for e in self.app_config.extensions],
                 "settings": {
                     "download_dir": s.download_dir, "github_token": s.github_token,
                     "check_interval_hours": s.check_interval_hours, "auto_install": s.auto_install,
                     "proxy": s.proxy, "timeout": s.timeout,
-                    "chrome_profile": s.chrome_profile, "edge_profile": s.edge_profile
+                    "chrome_profile": s.chrome_profile, "edge_profile": s.edge_profile,
+                    "webdav_url": s.webdav_url, "webdav_username": s.webdav_username,
+                    "webdav_password": s.webdav_password
                 }
             }
-            filename = f"browser_updater_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-            client.upload(filename, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+            
+            json_data = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            
+            if password:
+                # 加密备份
+                encrypted_data = BackupCrypto.encrypt(json_data, password)
+                filename = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.enc"
+                client.backup_to_dir(filename, encrypted_data)
+            else:
+                # 不加密
+                filename = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+                client.backup_to_dir(filename, json_data)
+            
             self.log_mgr.log(f"备份到 WebDAV: {filename}")
-            messagebox.showinfo("成功", f"已备份到: {filename}")
+            messagebox.showinfo("成功", f"已备份到: {WebDAVClient.BACKUP_DIR}/{filename}")
         except Exception as e:
             messagebox.showerror("错误", f"备份失败: {e}")
     
     def _webdav_restore(self):
-        if not self.webdav_settings.get("url"):
-            messagebox.showwarning("提示", "请先配置 WebDAV 设置")
+        s = self.app_config.settings
+        if not s.webdav_url:
+            messagebox.showwarning("提示", "请先在设置中配置 WebDAV")
             return
-        filename = simpledialog.askstring("恢复", "输入备份文件名:", parent=self)
-        if not filename: return
         try:
-            client = WebDAVClient(self.webdav_settings["url"],
-                                  self.webdav_settings["username"],
-                                  self.webdav_settings["password"])
-            data = json.loads(client.download(filename).decode("utf-8"))
+            client = WebDAVClient(s.webdav_url, s.webdav_username, s.webdav_password)
+            backups = client.list_backups()
+            if not backups:
+                messagebox.showinfo("提示", "没有找到备份文件")
+                return
+            # 显示选择对话框
+            RestoreDialog(self, client, backups, self._do_restore)
+        except Exception as e:
+            messagebox.showerror("错误", f"获取备份列表失败: {e}")
+    
+    def _do_restore(self, client, filename):
+        """执行恢复操作"""
+        try:
+            raw_data = client.download_from_dir(filename)
+            
+            # 检查是否是加密文件
+            if filename.endswith('.enc'):
+                password = simpledialog.askstring("解密备份", "请输入解密密码:", 
+                                                  show="*", parent=self)
+                if password is None:
+                    return
+                try:
+                    raw_data = BackupCrypto.decrypt(raw_data, password)
+                except ValueError as e:
+                    messagebox.showerror("错误", f"解密失败，密码可能不正确: {e}")
+                    return
+            
+            data = json.loads(raw_data.decode("utf-8"))
             self.app_config.extensions = [
                 ExtensionConfig(name=e["name"], extension_id=e["extension_id"], github_repo=e["github_repo"],
-                               asset_pattern=e["asset_pattern"], browser=e.get("browser", "chrome"))
+                               asset_pattern=e["asset_pattern"], browser=e.get("browser", "chrome"),
+                               custom_path=e.get("custom_path", ""))
                 for e in data.get("extensions", [])
             ]
-            s = data.get("settings", {})
+            st = data.get("settings", {})
             self.app_config.settings = Settings(
-                download_dir=s.get("download_dir", "./downloads"),
-                github_token=s.get("github_token", ""),
-                check_interval_hours=s.get("check_interval_hours", 24),
-                auto_install=s.get("auto_install", False),
-                proxy=s.get("proxy", ""),
-                timeout=s.get("timeout", 20),
-                chrome_profile=s.get("chrome_profile", ""),
-                edge_profile=s.get("edge_profile", "")
+                download_dir=st.get("download_dir", "./downloads"),
+                github_token=st.get("github_token", ""),
+                check_interval_hours=st.get("check_interval_hours", 24),
+                auto_install=st.get("auto_install", False),
+                proxy=st.get("proxy", ""),
+                timeout=st.get("timeout", 20),
+                chrome_profile=st.get("chrome_profile", ""),
+                edge_profile=st.get("edge_profile", ""),
+                webdav_url=st.get("webdav_url", ""),
+                webdav_username=st.get("webdav_username", ""),
+                webdav_password=st.get("webdav_password", "")
             )
             self._refresh_list()
+            # 自动保存到本地
+            self._save_config()
             self.log_mgr.log(f"从 WebDAV 恢复: {filename}")
-            messagebox.showinfo("成功", "配置已恢复")
+            messagebox.showinfo("成功", "配置已恢复并保存到本地")
         except Exception as e:
             messagebox.showerror("错误", f"恢复失败: {e}")
     
@@ -924,6 +1478,9 @@ class ConfigUI(tk.Tk):
     
     def _show_logs(self):
         LogDialog(self, self.log_mgr.get_logs())
+    
+    def _show_background_task(self):
+        BackgroundTaskDialog(self, str(self.config_path), self.app_config.settings.check_interval_hours)
 
 
 def run_config_ui(config_path="config.json"):

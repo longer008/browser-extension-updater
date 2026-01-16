@@ -7,21 +7,44 @@ Browser Extension Updater - Launcher Script
 
 import sys
 import argparse
+import os
 from pathlib import Path
 
+
+def get_app_dir() -> Path:
+    """获取应用程序所在目录（支持 PyInstaller 打包后的 exe）"""
+    if getattr(sys, 'frozen', False):
+        # PyInstaller 打包后的 exe
+        return Path(sys.executable).parent
+    else:
+        # 直接运行 Python 脚本
+        return Path(__file__).parent
+
+
+def get_default_config_path() -> str:
+    """获取默认配置文件路径"""
+    return str(get_app_dir() / "config.json")
+
+
+# 切换工作目录到应用程序所在目录
+os.chdir(get_app_dir())
+
 # 添加 src 目录到路径
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(get_app_dir()))
 
 
 def main():
+    default_config = get_default_config_path()
+    
     parser = argparse.ArgumentParser(description="浏览器插件版本检查与更新程序")
     parser.add_argument("command", nargs="?", default="ui", 
                        choices=["ui", "check", "update"],
                        help="命令: ui(配置界面), check(检查更新), update(执行更新)")
-    parser.add_argument("-c", "--config", default="config.json", help="配置文件路径")
+    parser.add_argument("-c", "--config", default=default_config, help="配置文件路径")
     parser.add_argument("-n", "--name", help="指定插件名称")
     parser.add_argument("-f", "--force", action="store_true", help="强制更新")
     parser.add_argument("-v", "--verbose", action="store_true", help="详细输出")
+    parser.add_argument("-s", "--silent", action="store_true", help="静默模式（用于后台任务）")
     
     args = parser.parse_args()
     
@@ -68,6 +91,12 @@ def main():
     
     elif args.command == "update":
         # 执行更新
+        if args.silent:
+            # 静默模式 - 用于后台任务
+            from src.scheduler import check_and_update_silent
+            check_and_update_silent(args.config)
+            return 0
+        
         from src.config import load_and_validate_config
         from src.main import ExtensionUpdater
         

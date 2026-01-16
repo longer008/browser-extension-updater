@@ -77,6 +77,9 @@ class Settings:
         timeout: 网络请求超时时间（秒），默认为 20
         chrome_profile: Chrome Profile 名称，为空时自动检测
         edge_profile: Edge Profile 名称，为空时自动检测
+        webdav_url: WebDAV 服务器地址
+        webdav_username: WebDAV 用户名
+        webdav_password: WebDAV 密码
     """
     download_dir: str = "./downloads"
     github_token: str = ""
@@ -86,6 +89,9 @@ class Settings:
     timeout: int = 20
     chrome_profile: str = ""
     edge_profile: str = ""
+    webdav_url: str = ""
+    webdav_username: str = ""
+    webdav_password: str = ""
 
 
 @dataclass
@@ -148,7 +154,10 @@ def _parse_settings(data: Optional[Dict[str, Any]]) -> Settings:
         proxy=data.get("proxy", ""),
         timeout=data.get("timeout", 20),
         chrome_profile=data.get("chrome_profile", ""),
-        edge_profile=data.get("edge_profile", "")
+        edge_profile=data.get("edge_profile", ""),
+        webdav_url=data.get("webdav_url", ""),
+        webdav_username=data.get("webdav_username", ""),
+        webdav_password=data.get("webdav_password", "")
     )
 
 
