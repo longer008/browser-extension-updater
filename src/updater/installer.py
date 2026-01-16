@@ -83,6 +83,36 @@ class Installer:
         
         return dest_dir
     
+    def _find_extension_root(self, extracted_dir: Path) -> Path:
+        """
+        查找解压后的扩展根目录
+        
+        有些 zip 文件解压后会有一个版本号目录（如 3.5.0/），
+        需要找到包含 manifest.json 的目录作为扩展根目录。
+        
+        Args:
+            extracted_dir: 解压后的目录
+            
+        Returns:
+            扩展根目录路径
+        """
+        # 如果当前目录有 manifest.json，直接返回
+        if (extracted_dir / "manifest.json").exists():
+            return extracted_dir
+        
+        # 查找子目录中的 manifest.json
+        for item in extracted_dir.iterdir():
+            if item.is_dir():
+                if (item / "manifest.json").exists():
+                    return item
+                # 再深入一层查找
+                for subitem in item.iterdir():
+                    if subitem.is_dir() and (subitem / "manifest.json").exists():
+                        return subitem
+        
+        # 没找到，返回原目录
+        return extracted_dir
+    
     def install_extension(
         self,
         zip_path: Path,
@@ -92,11 +122,13 @@ class Installer:
     ) -> Path:
         """安装插件（解压并复制到扩展目录）
         
+        会自动识别 zip 中的版本目录，将扩展文件复制到目标目录。
+        
         Args:
             zip_path: 下载的 zip 文件路径
-            extension_dir: 浏览器扩展目录
+            extension_dir: 目标扩展目录（自定义路径时直接复制到此目录）
             version: 版本号
-            temp_dir: 临时解压目录，如果不提供则使用 zip 文件所在目录
+            temp_dir: 临时解压目录
             
         Returns:
             安装后的插件目录路径
@@ -106,12 +138,30 @@ class Installer:
         
         try:
             # 解压到临时目录
-            extracted_dir = self.extract_zip(zip_path, temp_dir)
+            self.extract_zip(zip_path, temp_dir)
             
-            # 复制到扩展目录
-            installed_dir = self.copy_to_extension_dir(extracted_dir, extension_dir, version)
+            # 找到扩展根目录（可能在版本号子目录中）
+            source_dir = self._find_extension_root(temp_dir)
             
-            return installed_dir
+            # 确保目标目录存在
+            extension_dir.mkdir(parents=True, exist_ok=True)
+            
+            # 清空目标目录中的旧文件（保留目录本身）
+            for item in extension_dir.iterdir():
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+            
+            # 复制所有文件到目标目录
+            for item in source_dir.iterdir():
+                dest_item = extension_dir / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dest_item, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, dest_item)
+            
+            return extension_dir
         finally:
             # 清理临时目录
             if temp_dir.exists():
