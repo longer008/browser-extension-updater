@@ -522,7 +522,16 @@ class ConfigUI(tk.Tk):
             self.status_var.set("新配置 (未保存)")
     
     def _refresh_list(self):
-
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        
+        for i, ext in enumerate(self.app_config.extensions):
+            try:
+                profile = self.app_config.settings.chrome_profile if ext.browser == "chrome" else self.app_config.settings.edge_profile
+                reader = get_reader(ext.browser, profile)
+                local_ver = reader.get_extension_version(ext.extension_id) or "未安装"
+            except Exception:
+                local_ver = "错误"
             
             self.tree.insert("", tk.END, iid=str(i), values=(
                 ext.name, ext.browser, ext.github_repo, ext.asset_pattern, local_ver
