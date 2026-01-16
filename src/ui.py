@@ -445,7 +445,166 @@ class VersionCheckDialog(tk.Toplevel):
         self.btn.config(text="关闭", command=self.destroy)
 
 
-class ConfigUI(tk.Tk):
+class UpdateDialog(tk.Toplevel):
+    """更新进度对话框"""
+    def __init__(self, parent, extensions: list, settings: Settings, log_mgr: LogManager):
+        super().__init__(parent)
+        self.title("更新扩展")
+        self.geometry("550x400")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        
+        self.extensions = extensions
+        self.settings = settings
+        self.log_mgr = log_mgr
+        self._cancelled = False
+        self.results = []
+        
+        frame = ttk.Frame(self, padding=15)
+        frame.pack(fill=tk.BOTH, expand=True)
+        
+        self.status_var = tk.StringVar(value="准备更新...")
+        ttk.Label(frame, textvariable=self.status_var, font=("", 10)).pack(anchor=tk.W, pady=5)
+        
+        self.progress = ttk.Progressbar(frame, mode="determinate", length=500)
+        self.progress.pack(pady=10, fill=tk.X)
+        
+        # 日志区域
+        ttk.Label(frame, text="更新日志:").pack(anchor=tk.W)
+        self.log_text = scrolledtext.ScrolledText(frame, height=12, font=("Consolas", 9))
+        self.log_text.pack(fill=tk.BOTH, expand=True, pady=5)
+        
+        btn_frame = ttk.Frame(frame)
+        btn_frame.pack(pady=10)
+        self.btn = ttk.Button(btn_frame, text="取消", command=self._cancel, width=10)
+        self.btn.pack()
+        
+        center_window(self, parent)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        threading.Thread(target=self._update_all, daemon=True).start()
+    
+    def _log(self, msg):
+        self.after(0, lambda: self._append_log(msg))
+    
+    def _append_log(self, msg):
+        self.log_text.insert(tk.END, msg + "\n")
+        self.log_text.see(tk.END)
+    
+    def _cancel(self):
+        self._cancelled = True
+        self.destroy()
+    
+    def _update_all(self):
+        from .main import ExtensionUpdater
+        from .updater import VersionComparator
+        
+        total = len(self.extensions)
+        updated = 0
+        failed = 0
+        skipped = 0
+        
+        try:
+            updater = ExtensionUpdater(self.settings)
+        except Exception as e:
+            self._log(f"初始化失败: {e}")
+            self.after(0, lambda: self._finish(0, 0, total))
+            return
+        
+        for i, ext in enumerate(self.extensions):
+            if self._cancelled:
+                break
+            
+            self.after(0, lambda n=ext.name: self.status_var.set(f"正在处理: {n}"))
+            self.after(0, lambda v=(i+1)*100//total: self.progress.configure(value=v))
+            
+            self._log(f"\n[{i+1}/{total}] {ext.name}")
+            
+            try:
+                # 获取本地版本
+                if ext.custom_path:
+                    manifest_path = Path(ext.custom_path) / "manifest.json"
+                    if manifest_path.exists():
+                        with open(manifest_path, "r", encoding="utf-8") as f:
+                            local_ver = json.load(f).get("version")
+                    else:
+                        local_ver = None
+                else:
+                    profile = self.settings.chrome_profile if ext.browser == "chrome" else self.settings.edge_profile
+                    reader = get_reader(ext.browser, profile)
+                    local_ver = reader.get_extension_version(ext.extension_id)
+                
+                # 获取远程版本
+                client = GitHubClient(github_token=self.settings.github_token, timeout=self.settings.timeout)
+                release = client.get_latest_release(ext.github_repo)
+                remote_ver = release.tag_name.lstrip("vV")
+                
+                self._log(f"  本地: {local_ver or '未安装'}, 远程: {remote_ver}")
+                
+                # 比较版本
+                needs_update = False
+                if local_ver is None:
+                    needs_update = True
+                else:
+                    try:
+                        needs_update = VersionComparator.needs_update(local_ver, remote_ver)
+                    except:
+                        needs_update = local_ver != remote_ver
+                
+                if not needs_update:
+                    self._log(f"  ✓ 已是最新版本")
+                    skipped += 1
+                    continue
+                
+                # 查找资源文件
+                asset = client.find_matching_asset(release, ext.asset_pattern)
+                if not asset:
+                    self._log(f"  ✗ 未找到匹配的资源文件: {ext.asset_pattern}")
+                    failed += 1
+                    continue
+                
+                self._log(f"  下载: {asset.name}")
+                
+                # 下载
+                download_dir = Path(self.settings.download_dir)
+                download_dir.mkdir(parents=True, exist_ok=True)
+                dest_path = download_dir / asset.name
+                
+                downloaded = updater.downloader.download(
+                    url=asset.browser_download_url,
+                    dest_path=dest_path,
+                    expected_size=asset.size
+                )
+                
+                self._log(f"  已下载到: {downloaded}")
+                
+                # 安装（如果有自定义路径）
+                if ext.custom_path and self.settings.auto_install:
+                    self._log(f"  安装到: {ext.custom_path}")
+                    updater.installer.install_extension(
+                        zip_path=downloaded,
+                        extension_dir=Path(ext.custom_path),
+                        version=remote_ver
+                    )
+                    self._log(f"  ✓ 安装完成")
+                else:
+                    self._log(f"  ✓ 下载完成，请手动安装")
+                
+                updated += 1
+                self.log_mgr.record_check(ext.name, local_ver or "", remote_ver)
+                
+            except Exception as e:
+                self._log(f"  ✗ 错误: {e}")
+                failed += 1
+        
+        self.after(0, lambda: self._finish(updated, failed, skipped))
+    
+    def _finish(self, updated, failed, skipped):
+        self.progress.configure(value=100)
+        self.status_var.set(f"完成! 更新: {updated}, 失败: {failed}, 跳过: {skipped}")
+        self.btn.config(text="关闭", command=self.destroy)
+        self._log(f"\n===== 完成 =====")
+        self._log(f"更新: {updated}, 失败: {failed}, 跳过: {skipped}")
     def __init__(self, config_path="config.json"):
         super().__init__()
         self.config_path = Path(config_path)
@@ -498,11 +657,13 @@ class ConfigUI(tk.Tk):
         ttk.Button(toolbar, text="设置", command=self._edit_settings, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="添加", command=self._add_extension, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="删除", command=self._delete_extension, width=8).pack(side=tk.LEFT, padx=2)
-        ttk.Button(toolbar, text="测试", command=self._test_extension, width=8).pack(side=tk.LEFT, padx=2)
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
+        ttk.Button(toolbar, text="检查", command=self._test_extension, width=8).pack(side=tk.LEFT, padx=2)
+        ttk.Button(toolbar, text="更新", command=self._update_extension, width=8).pack(side=tk.LEFT, padx=2)
+        ttk.Button(toolbar, text="全部更新", command=self._update_all, width=10).pack(side=tk.LEFT, padx=2)
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
         ttk.Button(toolbar, text="保存", command=self._save_config, width=8).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="刷新", command=self._refresh_list, width=8).pack(side=tk.LEFT, padx=2)
-        ttk.Button(toolbar, text="统计", command=self._show_stats, width=8).pack(side=tk.RIGHT, padx=2)
     
     def _create_widgets(self):
         main = ttk.Frame(self, padding=5)
@@ -535,7 +696,8 @@ class ConfigUI(tk.Tk):
     def _create_context_menu(self):
         self.ctx_menu = tk.Menu(self, tearoff=0)
         self.ctx_menu.add_command(label="编辑", command=self._edit_extension)
-        self.ctx_menu.add_command(label="测试版本", command=self._test_extension)
+        self.ctx_menu.add_command(label="检查版本", command=self._test_extension)
+        self.ctx_menu.add_command(label="更新此扩展", command=self._update_extension)
         self.ctx_menu.add_separator()
         self.ctx_menu.add_command(label="删除", command=self._delete_extension)
         self.tree.bind("<Button-3>", self._show_context_menu)
@@ -661,6 +823,26 @@ class ConfigUI(tk.Tk):
         idx = int(sel[0])
         ext = self.app_config.extensions[idx]
         VersionCheckDialog(self, ext, self.app_config.settings)
+    
+    def _update_extension(self):
+        """更新选中的扩展"""
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("提示", "请先选择一个插件")
+            return
+        idx = int(sel[0])
+        ext = self.app_config.extensions[idx]
+        UpdateDialog(self, [ext], self.app_config.settings, self.log_mgr)
+        self._refresh_list()
+    
+    def _update_all(self):
+        """更新所有扩展"""
+        if not self.app_config.extensions:
+            messagebox.showwarning("提示", "没有配置任何扩展")
+            return
+        if messagebox.askyesno("确认", f"确定要检查并更新所有 {len(self.app_config.extensions)} 个扩展吗？"):
+            UpdateDialog(self, self.app_config.extensions, self.app_config.settings, self.log_mgr)
+            self._refresh_list()
     
     def _edit_settings(self):
         dlg = SettingsDialog(self, self.app_config.settings)
