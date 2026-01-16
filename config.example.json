@@ -1,45 +1,32 @@
 {
-  "_comment": "配置文件说明 - 此字段仅供参考，程序会忽略以下划线开头的字段",
-  "_extensions_help": {
-    "name": "插件显示名称，用于日志和输出",
-    "extension_id": "浏览器插件 ID，32 位字符串，可在浏览器扩展页面查看",
-    "github_repo": "GitHub 仓库地址，格式为 owner/repo-name",
-    "asset_pattern": "Release 资源文件匹配模式，支持通配符 * 和 ?",
-    "browser": "目标浏览器，可选值: chrome, edge"
-  },
-  "_settings_help": {
-    "download_dir": "下载文件保存目录，相对路径或绝对路径",
-    "github_token": "GitHub Personal Access Token，用于提高 API 速率限制（可选）",
-    "check_interval_hours": "自动检查更新的间隔时间（小时）",
-    "auto_install": "是否自动安装更新，false 表示仅下载"
-  },
+  "_comment": "配置文件示例 - 复制为 config.json 后使用",
   "extensions": [
     {
       "name": "uBlock Origin",
       "extension_id": "cjpalhdlnbpafiamejdnhcphjbkeiagm",
       "github_repo": "gorhill/uBlock",
       "asset_pattern": "uBlock0_*.chromium.zip",
-      "browser": "chrome"
+      "browser": "chrome",
+      "custom_path": ""
     },
     {
-      "name": "Tampermonkey",
-      "extension_id": "dhdgffkkebhmkfjojejmpbldmpobfkfo",
-      "github_repo": "nickyc975/user-script-manager",
-      "asset_pattern": "*.crx",
-      "browser": "chrome"
-    },
-    {
-      "name": "Dark Reader",
-      "extension_id": "eimadpbcbfnmbkopoojfekhnkhdbieeh",
-      "github_repo": "nickyc975/user-script-manager",
-      "asset_pattern": "darkreader-chrome-*.zip",
-      "browser": "edge"
+      "_comment": "解压缩加载的扩展示例",
+      "name": "My Extension",
+      "extension_id": "abcdefghijklmnopabcdefghijklmnop",
+      "github_repo": "user/repo",
+      "asset_pattern": "*.zip",
+      "browser": "chrome",
+      "custom_path": "E:/software/Chrome/my-extension"
     }
   ],
   "settings": {
     "download_dir": "./downloads",
     "github_token": "",
     "check_interval_hours": 24,
-    "auto_install": false
+    "auto_install": false,
+    "proxy": "",
+    "timeout": 20,
+    "chrome_profile": "",
+    "edge_profile": ""
   }
 }
