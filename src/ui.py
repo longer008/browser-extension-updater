@@ -132,7 +132,7 @@ class ExtensionDialog(tk.Toplevel):
         super().__init__(parent)
         self.result = None
         self.title("编辑插件" if ext else "添加插件")
-        self.geometry("500x300")
+        self.geometry("550x380")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -142,18 +142,30 @@ class ExtensionDialog(tk.Toplevel):
         
         self.vars = [tk.StringVar() for _ in range(4)]
         self.browser_var = tk.StringVar(value="chrome")
+        self.custom_path_var = tk.StringVar()
         labels = ["插件名称:", "插件 ID:", "GitHub 仓库:", "资源模式:"]
         
         for i, lbl in enumerate(labels):
-            ttk.Label(frame, text=lbl).grid(row=i, column=0, sticky=tk.W, pady=5)
-            ttk.Entry(frame, textvariable=self.vars[i], width=40).grid(row=i, column=1, pady=5)
+            ttk.Label(frame, text=lbl).grid(row=i, column=0, sticky=tk.W, pady=4)
+            ttk.Entry(frame, textvariable=self.vars[i], width=40).grid(row=i, column=1, pady=4)
         
-        ttk.Label(frame, text="浏览器:").grid(row=4, column=0, sticky=tk.W, pady=5)
+        ttk.Label(frame, text="浏览器:").grid(row=4, column=0, sticky=tk.W, pady=4)
         ttk.Combobox(frame, textvariable=self.browser_var, values=["chrome", "edge"], 
-                     state="readonly", width=37).grid(row=4, column=1, pady=5)
+                     state="readonly", width=37).grid(row=4, column=1, pady=4)
+        
+        # 自定义路径（用于解压缩加载的扩展）
+        ttk.Label(frame, text="自定义路径:").grid(row=5, column=0, sticky=tk.W, pady=4)
+        path_frame = ttk.Frame(frame)
+        path_frame.grid(row=5, column=1, pady=4, sticky=tk.W)
+        ttk.Entry(path_frame, textvariable=self.custom_path_var, width=32).pack(side=tk.LEFT)
+        ttk.Button(path_frame, text="浏览", width=6,
+                   command=self._browse_path).pack(side=tk.LEFT, padx=5)
+        
+        ttk.Label(frame, text="(可选，用于解压缩加载的扩展，留空则使用默认位置)", 
+                  font=("", 8)).grid(row=6, column=0, columnspan=2, sticky=tk.W)
         
         btn = ttk.Frame(frame)
-        btn.grid(row=5, column=0, columnspan=2, pady=15)
+        btn.grid(row=7, column=0, columnspan=2, pady=15)
         ttk.Button(btn, text="确定", command=self._ok, width=10).pack(side=tk.LEFT, padx=10)
         ttk.Button(btn, text="取消", command=self.destroy, width=10).pack(side=tk.LEFT)
         
@@ -163,18 +175,25 @@ class ExtensionDialog(tk.Toplevel):
             self.vars[2].set(ext.github_repo)
             self.vars[3].set(ext.asset_pattern)
             self.browser_var.set(ext.browser)
+            self.custom_path_var.set(ext.custom_path)
         else:
             self.vars[3].set("*.zip")
         center_window(self, parent)
         self.wait_window()
     
+    def _browse_path(self):
+        path = filedialog.askdirectory()
+        if path:
+            self.custom_path_var.set(path)
+    
     def _ok(self):
         vals = [v.get().strip() for v in self.vars]
         if not all(vals):
-            messagebox.showerror("错误", "请填写所有字段", parent=self)
+            messagebox.showerror("错误", "请填写所有必填字段", parent=self)
             return
         self.result = ExtensionConfig(name=vals[0], extension_id=vals[1], github_repo=vals[2],
-                                       asset_pattern=vals[3], browser=self.browser_var.get())
+                                       asset_pattern=vals[3], browser=self.browser_var.get(),
+                                       custom_path=self.custom_path_var.get().strip())
         self.destroy()
 
 
@@ -329,7 +348,7 @@ class VersionCheckDialog(tk.Toplevel):
     def __init__(self, parent, ext: ExtensionConfig, settings: Settings):
         super().__init__(parent)
         self.title(f"检查版本 - {ext.name}")
-        self.geometry("420x220")
+        self.geometry("500x260")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -342,23 +361,25 @@ class VersionCheckDialog(tk.Toplevel):
         frame.pack(fill=tk.BOTH, expand=True)
         
         self.status_var = tk.StringVar(value=f"正在获取版本信息... (超时: {settings.timeout}秒)")
-        ttk.Label(frame, textvariable=self.status_var, wraplength=380).pack(pady=10)
+        ttk.Label(frame, textvariable=self.status_var, wraplength=450).pack(pady=10)
         
-        self.progress = ttk.Progressbar(frame, mode="indeterminate", length=320)
+        self.progress = ttk.Progressbar(frame, mode="indeterminate", length=400)
         self.progress.pack(pady=10)
         self.progress.start()
         
         self.result_frame = ttk.Frame(frame)
         self.local_var = tk.StringVar()
         self.remote_var = tk.StringVar()
-        self.path_var = tk.StringVar()
         
         ttk.Label(self.result_frame, text="本地版本:").grid(row=0, column=0, sticky=tk.W, pady=2)
         ttk.Label(self.result_frame, textvariable=self.local_var, font=("", 10, "bold")).grid(row=0, column=1, sticky=tk.W, padx=10)
         ttk.Label(self.result_frame, text="远程版本:").grid(row=1, column=0, sticky=tk.W, pady=2)
         ttk.Label(self.result_frame, textvariable=self.remote_var, font=("", 10, "bold")).grid(row=1, column=1, sticky=tk.W, padx=10)
+        
+        # 可复制的路径输入框
         ttk.Label(self.result_frame, text="插件路径:").grid(row=2, column=0, sticky=tk.W, pady=2)
-        ttk.Label(self.result_frame, textvariable=self.path_var, font=("", 8)).grid(row=2, column=1, sticky=tk.W, padx=10)
+        self.path_entry = ttk.Entry(self.result_frame, width=45, state="readonly")
+        self.path_entry.grid(row=2, column=1, sticky=tk.W, padx=10, pady=2)
         
         self.btn = ttk.Button(frame, text="取消", command=self._cancel)
         self.btn.pack(pady=10)
@@ -373,10 +394,23 @@ class VersionCheckDialog(tk.Toplevel):
     
     def _check(self):
         try:
-            profile = self.settings.chrome_profile if self.ext.browser == "chrome" else self.settings.edge_profile
-            reader = get_reader(self.ext.browser, profile)
-            local = reader.get_extension_version(self.ext.extension_id) or "未安装"
-            ext_path = str(reader.extensions_dir)
+            # 优先使用自定义路径
+            if self.ext.custom_path:
+                ext_path = self.ext.custom_path
+                # 从自定义路径读取 manifest.json 获取版本
+                manifest_path = Path(ext_path) / "manifest.json"
+                if manifest_path.exists():
+                    import json
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                    local = manifest.get("version", "未知")
+                else:
+                    local = "未找到 manifest.json"
+            else:
+                profile = self.settings.chrome_profile if self.ext.browser == "chrome" else self.settings.edge_profile
+                reader = get_reader(self.ext.browser, profile)
+                local = reader.get_extension_version(self.ext.extension_id) or "未安装"
+                ext_path = str(reader.extensions_dir / self.ext.extension_id)
             
             if self._cancelled: return
             
@@ -396,7 +430,11 @@ class VersionCheckDialog(tk.Toplevel):
         self.status_var.set("获取成功")
         self.local_var.set(local)
         self.remote_var.set(remote)
-        self.path_var.set(path)
+        # 设置可复制的路径
+        self.path_entry.config(state="normal")
+        self.path_entry.delete(0, tk.END)
+        self.path_entry.insert(0, path)
+        self.path_entry.config(state="readonly")
         self.result_frame.pack(pady=10)
         self.btn.config(text="关闭", command=self.destroy)
     
@@ -527,9 +565,19 @@ class ConfigUI(tk.Tk):
         
         for i, ext in enumerate(self.app_config.extensions):
             try:
-                profile = self.app_config.settings.chrome_profile if ext.browser == "chrome" else self.app_config.settings.edge_profile
-                reader = get_reader(ext.browser, profile)
-                local_ver = reader.get_extension_version(ext.extension_id) or "未安装"
+                # 优先使用自定义路径
+                if ext.custom_path:
+                    manifest_path = Path(ext.custom_path) / "manifest.json"
+                    if manifest_path.exists():
+                        with open(manifest_path, "r", encoding="utf-8") as f:
+                            manifest = json.load(f)
+                        local_ver = manifest.get("version", "未知")
+                    else:
+                        local_ver = "路径无效"
+                else:
+                    profile = self.app_config.settings.chrome_profile if ext.browser == "chrome" else self.app_config.settings.edge_profile
+                    reader = get_reader(ext.browser, profile)
+                    local_ver = reader.get_extension_version(ext.extension_id) or "未安装"
             except Exception:
                 local_ver = "错误"
             
@@ -542,7 +590,8 @@ class ConfigUI(tk.Tk):
         s = self.app_config.settings
         data = {
             "extensions": [{"name": e.name, "extension_id": e.extension_id, "github_repo": e.github_repo,
-                           "asset_pattern": e.asset_pattern, "browser": e.browser} for e in self.app_config.extensions],
+                           "asset_pattern": e.asset_pattern, "browser": e.browser, 
+                           "custom_path": e.custom_path} for e in self.app_config.extensions],
             "settings": {
                 "download_dir": s.download_dir, "github_token": s.github_token,
                 "check_interval_hours": s.check_interval_hours, "auto_install": s.auto_install,

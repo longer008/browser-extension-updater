@@ -61,6 +61,7 @@ class ExtensionConfig:
     github_repo: str
     asset_pattern: str
     browser: str = "chrome"
+    custom_path: str = ""  # 自定义扩展路径（用于解压缩加载的扩展）
 
 
 @dataclass
@@ -122,7 +123,8 @@ def _parse_extension_config(data: Dict[str, Any]) -> ExtensionConfig:
         extension_id=data["extension_id"],
         github_repo=data["github_repo"],
         asset_pattern=data["asset_pattern"],
-        browser=data.get("browser", "chrome")
+        browser=data.get("browser", "chrome"),
+        custom_path=data.get("custom_path", "")
     )
 
 
