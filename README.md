@@ -27,7 +27,7 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/your-repo/browser-extension-updater.git
+git clone https://github.com/longer008/browser-extension-updater.git
 cd browser-extension-updater
 
 # 安装依赖
