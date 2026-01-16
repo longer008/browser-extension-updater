@@ -605,6 +605,9 @@ class UpdateDialog(tk.Toplevel):
         self.btn.config(text="关闭", command=self.destroy)
         self._log(f"\n===== 完成 =====")
         self._log(f"更新: {updated}, 失败: {failed}, 跳过: {skipped}")
+
+
+class ConfigUI(tk.Tk):
     def __init__(self, config_path="config.json"):
         super().__init__()
         self.config_path = Path(config_path)
