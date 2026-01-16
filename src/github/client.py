@@ -216,12 +216,35 @@ class GitHubClient:
             id=release_data.get("id", 0),
         )
     
+    def _normalize_repo(self, repo: str) -> str:
+        """
+        规范化 GitHub 仓库地址
+        
+        支持以下格式：
+        - owner/repo
+        - https://github.com/owner/repo
+        - github.com/owner/repo
+        """
+        repo = repo.strip()
+        # 移除 https://github.com/ 或 http://github.com/ 前缀
+        if repo.startswith("https://github.com/"):
+            repo = repo[19:]
+        elif repo.startswith("http://github.com/"):
+            repo = repo[18:]
+        elif repo.startswith("github.com/"):
+            repo = repo[11:]
+        # 移除末尾的斜杠和 .git
+        repo = repo.rstrip("/")
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        return repo
+    
     def get_latest_release(self, repo: str) -> Release:
         """
         获取指定仓库的最新 Release 信息
         
         Args:
-            repo: GitHub 仓库，格式为 "owner/repo"
+            repo: GitHub 仓库，格式为 "owner/repo" 或完整 URL
             
         Returns:
             Release 对象，包含最新版本信息
@@ -231,6 +254,7 @@ class GitHubClient:
             GitHubRateLimitError: API 速率限制
             GitHubAPIError: 其他 API 错误
         """
+        repo = self._normalize_repo(repo)
         url = f"{self.BASE_URL}/repos/{repo}/releases/latest"
         release_data = self._make_request(url)
         return self._parse_release(release_data)
