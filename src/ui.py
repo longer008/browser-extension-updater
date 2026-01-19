@@ -981,7 +981,7 @@ class UpdateDialog(tk.Toplevel):
 
 class CheckAllDialog(tk.Toplevel):
     """检查所有扩展版本的对话框"""
-    def __init__(self, parent, extensions: list, settings: Settings, log_mgr: LogManager):
+    def __init__(self, parent, extensions: list, settings: Settings, log_mgr: LogManager, on_complete=None):
         super().__init__(parent)
         self.title("检查所有版本")
         self.geometry("600x450")
@@ -992,7 +992,9 @@ class CheckAllDialog(tk.Toplevel):
         self.extensions = extensions
         self.settings = settings
         self.log_mgr = log_mgr
+        self.on_complete = on_complete
         self._cancelled = False
+        self.remote_versions = {}  # 存储远程版本信息
         
         frame = ttk.Frame(self, padding=15)
         frame.pack(fill=tk.BOTH, expand=True)
@@ -1010,10 +1012,10 @@ class CheckAllDialog(tk.Toplevel):
         self.tree.heading("local", text="本地版本")
         self.tree.heading("remote", text="远程版本")
         self.tree.heading("status", text="状态")
-        self.tree.column("name", width=150)
-        self.tree.column("local", width=100)
-        self.tree.column("remote", width=100)
-        self.tree.column("status", width=180)
+        self.tree.column("name", width=150, anchor=tk.CENTER)
+        self.tree.column("local", width=100, anchor=tk.CENTER)
+        self.tree.column("remote", width=100, anchor=tk.CENTER)
+        self.tree.column("status", width=180, anchor=tk.CENTER)
         
         scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -1068,6 +1070,9 @@ class CheckAllDialog(tk.Toplevel):
                 release = client.get_latest_release(ext.github_repo)
                 remote_ver = release.tag_name.lstrip("vV")
                 
+                # 保存远程版本信息
+                self.remote_versions[ext.name] = remote_ver
+                
                 # 比较版本
                 status = "✓ 最新"
                 if local_ver in ("未安装", "路径无效", "未知"):
@@ -1097,6 +1102,7 @@ class CheckAllDialog(tk.Toplevel):
                 
             except Exception as e:
                 errors += 1
+                self.remote_versions[ext.name] = "错误"
                 self.after(0, lambda n=ext.name, err=str(e): 
                            self.tree.insert("", tk.END, values=(n, "-", "-", f"✗ {err[:30]}")))
         
@@ -1110,6 +1116,10 @@ class CheckAllDialog(tk.Toplevel):
         # 发送系统通知
         if update_names:
             notify_update_available(update_names)
+        
+        # 调用回调更新主界面
+        if self.on_complete:
+            self.on_complete(self.remote_versions)
 
 
 class ConfigUI(tk.Tk):
@@ -1133,6 +1143,10 @@ class ConfigUI(tk.Tk):
         x = (self.winfo_screenwidth() - 750) // 2
         y = (self.winfo_screenheight() - 500) // 2
         self.geometry(f"750x500+{x}+{y}")
+        
+        # 启动后自动获取远程版本（后台线程）
+        if self.app_config.extensions:
+            self.after(500, self._auto_fetch_remote_versions)
     
     def _create_menu(self):
         menubar = tk.Menu(self)
@@ -1177,19 +1191,21 @@ class ConfigUI(tk.Tk):
         main = ttk.Frame(self, padding=5)
         main.pack(fill=tk.BOTH, expand=True)
         
-        cols = ("name", "browser", "repo", "pattern", "local_ver")
+        cols = ("name", "browser", "repo", "pattern", "local_ver", "remote_ver")
         self.tree = ttk.Treeview(main, columns=cols, show="headings", selectmode="browse")
         self.tree.heading("name", text="插件名称")
         self.tree.heading("browser", text="浏览器")
         self.tree.heading("repo", text="GitHub 仓库")
         self.tree.heading("pattern", text="资源模式")
         self.tree.heading("local_ver", text="本地版本")
+        self.tree.heading("remote_ver", text="远程版本")
         
-        self.tree.column("name", width=140)
-        self.tree.column("browser", width=70)
-        self.tree.column("repo", width=180)
-        self.tree.column("pattern", width=100)
-        self.tree.column("local_ver", width=100)
+        self.tree.column("name", width=120, anchor=tk.CENTER)
+        self.tree.column("browser", width=70, anchor=tk.CENTER)
+        self.tree.column("repo", width=160, anchor=tk.CENTER)
+        self.tree.column("pattern", width=80, anchor=tk.CENTER)
+        self.tree.column("local_ver", width=80, anchor=tk.CENTER)
+        self.tree.column("remote_ver", width=80, anchor=tk.CENTER)
         
         scrollbar = ttk.Scrollbar(main, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -1251,10 +1267,46 @@ class ConfigUI(tk.Tk):
             except Exception:
                 local_ver = "错误"
             
+            # 远程版本默认显示为 "-"，点击"检查所有版本"时更新
             self.tree.insert("", tk.END, iid=str(i), values=(
-                ext.name, ext.browser, ext.github_repo, ext.asset_pattern, local_ver
+                ext.name, ext.browser, ext.github_repo, ext.asset_pattern, local_ver, "-"
             ))
         self.status_var.set(f"已刷新 {len(self.app_config.extensions)} 个插件")
+    
+    def _update_remote_versions(self, remote_versions: dict):
+        """更新主界面的远程版本列"""
+        for i, ext in enumerate(self.app_config.extensions):
+            item_id = str(i)
+            if item_id in self.tree.get_children():
+                current_values = list(self.tree.item(item_id, "values"))
+                # 更新远程版本列（第6列，索引5）
+                if ext.name in remote_versions:
+                    current_values[5] = remote_versions[ext.name]
+                    self.tree.item(item_id, values=current_values)
+    
+    def _auto_fetch_remote_versions(self):
+        """启动时自动获取远程版本（后台线程）"""
+        def fetch():
+            remote_versions = {}
+            for ext in self.app_config.extensions:
+                try:
+                    client = GitHubClient(
+                        github_token=self.app_config.settings.github_token,
+                        timeout=self.app_config.settings.timeout
+                    )
+                    release = client.get_latest_release(ext.github_repo)
+                    remote_ver = release.tag_name.lstrip("vV")
+                    remote_versions[ext.name] = remote_ver
+                except Exception:
+                    remote_versions[ext.name] = "错误"
+            
+            # 在主线程中更新 UI
+            self.after(0, lambda: self._update_remote_versions(remote_versions))
+            self.after(0, lambda: self.status_var.set(f"已加载 {len(self.app_config.extensions)} 个插件的远程版本"))
+        
+        # 显示加载提示
+        self.status_var.set("正在获取远程版本...")
+        threading.Thread(target=fetch, daemon=True).start()
     
     def _save_config(self):
         s = self.app_config.settings
@@ -1339,7 +1391,8 @@ class ConfigUI(tk.Tk):
         if not self.app_config.extensions:
             messagebox.showwarning("提示", "没有配置任何扩展")
             return
-        CheckAllDialog(self, self.app_config.extensions, self.app_config.settings, self.log_mgr)
+        CheckAllDialog(self, self.app_config.extensions, self.app_config.settings, self.log_mgr, 
+                      on_complete=self._update_remote_versions)
     
     def _update_extension(self):
         """更新选中的扩展"""
